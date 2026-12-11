@@ -358,8 +358,11 @@ async function getBookingsStore() {
     try {
       bookingsStore = await supabaseStore.listBookings();
     } catch (error) {
+      if (IS_DEPLOYED_ENVIRONMENT) throw error;
       console.warn('Supabase bookings read failed; using JSON fallback:', error.message);
     }
+  } else if (IS_DEPLOYED_ENVIRONMENT) {
+    throw new Error('Supabase booking storage is not configured for this deployment.');
   }
   return bookingsStore;
 }
@@ -654,17 +657,28 @@ function upsertBookingInMemory(booking) {
 }
 
 async function persistBooking(booking) {
+  if (IS_DEPLOYED_ENVIRONMENT && !supabaseStore.enabled) {
+    throw new Error('Supabase booking storage is not configured for this deployment.');
+  }
+
   if (supabaseStore.enabled) {
     try {
       const saved = await supabaseStore.insertBooking(booking);
       upsertBookingInMemory(saved);
       return saved;
     } catch (error) {
+      if (IS_DEPLOYED_ENVIRONMENT) throw error;
       console.warn('Supabase booking write failed; using JSON fallback:', error.message);
     }
   }
+  const existingIndex = bookingsStore.findIndex((entry) => entry && entry.id === booking.id);
+  const existingBooking = existingIndex >= 0 ? bookingsStore[existingIndex] : null;
   upsertBookingInMemory(booking);
-  saveBookingsToDisk();
+  if (!saveBookingsToDisk()) {
+    if (existingIndex >= 0) bookingsStore[existingIndex] = existingBooking;
+    else bookingsStore = bookingsStore.filter((entry) => String(entry.id) !== String(booking.id));
+    throw new Error('Unable to persist the booking to the local account store.');
+  }
   return booking;
 }
 
@@ -960,14 +974,23 @@ app.get('/api/payment-methods', async (req, res) => {
  * Returns all bookings to admins and only the signed-in client's bookings to clients.
  */
 app.get('/api/bookings', requireBookingAccess, async (req, res) => {
-  const bookings = await getBookingsStore();
-  const results = req.portalActor.role === 'admin'
-    ? bookings
-    : bookings.filter((booking) => normalizeEmail(booking.email) === req.portalActor.email);
-  res.json(results.map((booking) => ({
-    ...booking,
-    createdAt: booking.createdAt || booking.timestamp || 'N/A'
-  })));
+  try {
+    const bookings = await getBookingsStore();
+    const results = req.portalActor.role === 'admin'
+      ? bookings
+      : bookings.filter((booking) => normalizeEmail(booking.email) === req.portalActor.email);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(results.map((booking) => ({
+      ...booking,
+      createdAt: booking.createdAt || booking.timestamp || 'N/A'
+    })));
+  } catch (error) {
+    console.error('Booking list failed:', error);
+    res.status(503).json({
+      success: false,
+      error: 'Unable to load bookings. Check the Supabase booking table and connection.'
+    });
+  }
 });
 
 app.get('/api/notifications', requireBookingAccess, async (req, res) => {
@@ -1154,10 +1177,14 @@ app.post('/api/bookings', async (req, res) => {
     });
   } catch (error) {
     console.error('Booking submission failed:', error);
-    return res.status(500).json({
+    return res.status(IS_DEPLOYED_ENVIRONMENT ? 503 : 500).json({
       success: false,
-      error: 'Server error',
-      message: error && error.message ? error.message : 'Unexpected booking submission error'
+      error: IS_DEPLOYED_ENVIRONMENT
+        ? 'Unable to save the booking. Check the Supabase bookings table and connection.'
+        : 'Server error',
+      message: IS_DEPLOYED_ENVIRONMENT
+        ? 'The booking was not saved. Please try again later.'
+        : (error && error.message ? error.message : 'Unexpected booking submission error')
     });
   }
 });

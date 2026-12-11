@@ -9952,8 +9952,11 @@
       tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-gray-400"><span class="kgc-spinner"></span>Loading your bookings...</td></tr>';
 
       try {
-        var response = await bookingApiFetch('/api/bookings');
+        var response = await bookingApiFetch('/api/bookings', { cache: 'no-store' });
         var result   = await readJsonResponse(response);
+        if (!response.ok) {
+          throw new Error((result && (result.error || result.message)) || 'Could not load your bookings.');
+        }
         var myBookings = normalizeBookings(result);
         portalState.bookings = myBookings;
 
