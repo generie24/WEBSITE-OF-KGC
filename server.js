@@ -2352,6 +2352,18 @@ app.post('/api/auth/login', async (req, res) => {
         error: 'Supabase denied the account update. Check that SUPABASE_SERVICE_ROLE_KEY is from the configured project and restart the server.'
       });
     }
+    if (isSupabaseUnavailable(error)) {
+      return res.status(503).json({
+        success: false,
+        error: 'Supabase cannot be reached. Verify the Project URL in SUPABASE_URL and NEXT_PUBLIC_SUPABASE_URL in Vercel, then redeploy.'
+      });
+    }
+    if (Number(error && error.status) === 401 || Number(error && error.status) === 403) {
+      return res.status(503).json({
+        success: false,
+        error: 'Supabase rejected the server credentials. Verify SUPABASE_SERVICE_ROLE_KEY belongs to the configured project in Vercel.'
+      });
+    }
     return res.status(503).json({
       success: false,
       error: 'The sign-in service is temporarily unavailable. Please try again later.'
