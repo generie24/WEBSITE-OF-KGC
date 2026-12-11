@@ -64,6 +64,7 @@ const DEMO_USERS = IS_DEPLOYED_ENVIRONMENT ? [] : [
 // ── In-memory bookings store (seeded from disk on startup) ──────────────────
 let bookingsStore = [];
 let usersStore = [];
+let usersStoreSource = 'json';
 let bookingMessagesStore = [];
 let notificationsStore = [];
 
@@ -216,10 +217,6 @@ async function getUsersByEmail(email) {
     try {
       return await supabaseStore.findUsersByEmail(normalizedEmail);
     } catch (error) {
-      if (IS_DEPLOYED_ENVIRONMENT) {
-        console.error('Supabase user lookup failed:', error);
-        throw error;
-      }
       console.warn('Supabase user lookup failed; using JSON fallback:', error.message);
     }
   }
@@ -234,6 +231,15 @@ function isSupabaseCredentialRejection(error) {
   const message = String(error && error.message || '');
   return code === 'invalid_credentials' ||
     (status === 400 && /invalid login credentials/i.test(message));
+}
+
+function isSupabaseUnavailable(error) {
+  const code = String(error && error.code || '').toLowerCase();
+  const status = Number(error && error.status);
+  const message = String(error && error.message || '').toLowerCase();
+  return code === 'authretryablefetcherror' ||
+    status === 0 ||
+    /fetch failed|network|dns|timeout|temporarily unavailable/i.test(message);
 }
 
 loadBookingsFromDisk();
@@ -358,9 +364,13 @@ async function getUsersStore() {
   if (supabaseStore.enabled) {
     try {
       usersStore = await supabaseStore.listUsers();
+      usersStoreSource = 'supabase';
     } catch (error) {
+      usersStoreSource = 'json';
       console.warn('Supabase users read failed; using JSON fallback:', error.message);
     }
+  } else {
+    usersStoreSource = 'json';
   }
   return usersStore;
 }
@@ -710,12 +720,29 @@ async function persistUserUpdate(id, changes) {
   return user;
 }
 
-async function persistUserDelete(id) {
-  if (supabaseStore.enabled) {
-    const deleted = await supabaseStore.deleteUser(id);
-    usersStore = usersStore.filter((entry) => String(entry.id) !== String(id));
-    return deleted;
+async function updateAdminAccount(id, changes, source) {
+  if (source === 'supabase') {
+    if (!supabaseStore.enabled) throw new Error('Supabase account storage is not configured.');
+    return supabaseStore.updateUser(id, changes);
   }
+
+  const index = usersStore.findIndex((entry) => String(entry.id) === String(id));
+  if (index < 0) return null;
+  const previous = usersStore[index];
+  usersStore[index] = Object.assign({}, previous, changes);
+  if (!saveUsersToDisk()) {
+    usersStore[index] = previous;
+    throw new Error('Unable to persist the account update to the local account store.');
+  }
+  return usersStore[index];
+}
+
+async function deleteAdminAccount(id, source) {
+  if (source === 'supabase') {
+    if (!supabaseStore.enabled) throw new Error('Supabase account storage is not configured.');
+    return supabaseStore.deleteUser(id);
+  }
+
   const index = usersStore.findIndex((entry) => String(entry.id) === String(id));
   if (index < 0) return null;
   const [deleted] = usersStore.splice(index, 1);
@@ -1334,13 +1361,11 @@ app.get('/api/admin/clients', requireAdminSession, async (req, res) => {
 
 app.get('/api/admin/accounts', requireAdminSession, async (req, res) => {
   try {
-    const accounts = supabaseStore.enabled
-      ? await supabaseStore.listUsers()
-      : usersStore;
+    const accounts = await getUsersStore();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       success: true,
-      source: supabaseStore.enabled ? 'supabase' : 'json',
+      source: usersStoreSource,
       data: accounts.map((user) => ({
         id: String(user.id),
         name: user.name || '',
@@ -1371,6 +1396,7 @@ app.get('/api/admin/accounts', requireAdminSession, async (req, res) => {
 
 app.patch('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
   const accountId = String(req.params.id || '');
+  let accountSource = req.body && ['supabase', 'json'].includes(req.body.source) ? req.body.source : '';
   const roleValue = String(req.body && req.body.role || '').trim().toLowerCase();
   const statusValue = String(req.body && req.body.status || '').trim().toLowerCase();
   const role = roleValue === 'client' ? 'client' : roleValue === 'admin' ? 'admin' : '';
@@ -1389,9 +1415,11 @@ app.patch('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
   }
 
   try {
-    const accounts = supabaseStore.enabled
-      ? await supabaseStore.listUsers()
-      : usersStore;
+    if (!accountSource) {
+      await getUsersStore();
+      accountSource = usersStoreSource;
+    }
+    const accounts = accountSource === 'supabase' ? await supabaseStore.listUsers() : usersStore;
     const target = accounts.find((user) => String(user.id) === accountId);
     if (!target) return res.status(404).json({ success: false, error: 'Account not found.' });
 
@@ -1414,9 +1442,7 @@ app.patch('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
       status,
       isApproved: status === 'Approved'
     };
-    const saved = supabaseStore.enabled
-      ? await supabaseStore.updateUser(accountId, changes)
-      : await persistUserUpdate(accountId, changes);
+    const saved = await updateAdminAccount(accountId, changes, accountSource);
     if (!saved) return res.status(404).json({ success: false, error: 'Account not found.' });
 
     res.json({
@@ -1434,7 +1460,7 @@ app.patch('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
     console.error('Admin account update failed:', error);
     res.status(503).json({
       success: false,
-      error: supabaseStore.enabled
+      error: accountSource === 'supabase'
         ? 'Unable to update this account in Supabase.'
         : 'Unable to update this account.'
     });
@@ -1443,15 +1469,19 @@ app.patch('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
 
 app.delete('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
   const accountId = String(req.params.id || '');
+  const sourceHeader = String(req.headers['x-account-source'] || '');
+  let accountSource = ['supabase', 'json'].includes(sourceHeader) ? sourceHeader : '';
   if (!accountId) return res.status(400).json({ success: false, error: 'A valid account ID is required.' });
   if (accountId === String(req.adminUserId)) {
     return res.status(400).json({ success: false, error: 'You cannot delete your own account.' });
   }
 
   try {
-    const accounts = supabaseStore.enabled
-      ? await supabaseStore.listUsers()
-      : usersStore;
+    if (!accountSource) {
+      await getUsersStore();
+      accountSource = usersStoreSource;
+    }
+    const accounts = accountSource === 'supabase' ? await supabaseStore.listUsers() : usersStore;
     const target = accounts.find((user) => String(user.id) === accountId);
     if (!target) return res.status(404).json({ success: false, error: 'Account not found.' });
 
@@ -1467,14 +1497,14 @@ app.delete('/api/admin/accounts/:id', requireAdminSession, async (req, res) => {
       }
     }
 
-    const deleted = await persistUserDelete(accountId);
+    const deleted = await deleteAdminAccount(accountId, accountSource);
     if (!deleted) return res.status(404).json({ success: false, error: 'Account not found.' });
     res.json({ success: true, message: 'Account deleted successfully.' });
   } catch (error) {
     console.error('Admin account deletion failed:', error);
     res.status(503).json({
       success: false,
-      error: supabaseStore.enabled
+      error: accountSource === 'supabase'
         ? 'Unable to delete this account from Supabase. No local fallback was applied.'
         : 'Unable to delete this account from the local account store.'
     });
@@ -2152,8 +2182,13 @@ app.post('/api/auth/login', async (req, res) => {
         if (error.code === 'ACCOUNT_LINK_CONFLICT') {
           return res.status(403).json({ success: false, error: error.message });
         }
-        if (!isSupabaseCredentialRejection(error)) throw error;
-        console.warn('Supabase rejected the sign-in credentials.');
+        if (isSupabaseCredentialRejection(error)) {
+          console.warn('Supabase rejected the sign-in credentials.');
+        } else if (isSupabaseUnavailable(error)) {
+          console.warn('Supabase Auth is unreachable; continuing with the local account store.');
+        } else {
+          throw error;
+        }
       }
     }
 

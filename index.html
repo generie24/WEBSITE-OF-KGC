@@ -5675,6 +5675,7 @@
     };
     var adminAccountState = [];
     var adminAccountListLoaded = false;
+    var adminAccountSource = 'json';
     var adminAccountLoadPromise = null;
     var adminDashboardRefreshTimer = null;
     var notificationRefreshTimer = null;
@@ -7497,13 +7498,7 @@
             throw new Error('This account has an unsupported role. Contact an administrator.');
           }
 
-          if (accountRole === 'client' && result.data.authProvider === 'supabase') {
-            var client = await getSupabaseClient();
-            var clientLogin = await client.auth.signInWithPassword({ email: email, password: pass });
-            if (clientLogin.error) throw clientLogin.error;
-            if (!clientLogin.data.user) throw new Error('Supabase did not return a signed-in client.');
-            setSupabaseClientUser(clientLogin.data.user);
-          } else if (accountRole === 'client') {
+          if (accountRole === 'client') {
             setLocalClientUser(result.data);
           }
 
@@ -7538,7 +7533,10 @@
         }
       } catch (err) {
         console.error('Sign-in failed:', err);
-        window.showToast('\u274c ' + (err.message || 'The sign-in service is unavailable. Please try again later.'), 'error');
+        var signInMessage = err && /failed to fetch|networkerror|load failed/i.test(String(err.message || err))
+          ? 'Cannot reach the sign-in server. Refresh the page and try again.'
+          : (err.message || 'The sign-in service is unavailable. Please try again later.');
+        window.showToast('\u274c ' + signInMessage, 'error');
         return;
       }
 
@@ -7700,7 +7698,10 @@
         }
       } catch (err) {
         console.error('Registration error:', err);
-        window.showToast('\u274c ' + (err.message || 'Registration failed.'), 'error');
+        var registrationMessage = err && /failed to fetch|networkerror|load failed/i.test(String(err.message || err))
+          ? 'Cannot reach the sign-up server. Start the app server and try again.'
+          : (err.message || 'Registration failed.');
+        window.showToast('\u274c ' + registrationMessage, 'error');
       }
     };
 
@@ -9382,6 +9383,7 @@
             throw new Error((result && result.error) || 'Unable to load registered accounts.');
           }
           adminAccountState = result.data;
+          adminAccountSource = result.source === 'supabase' ? 'supabase' : 'json';
           adminAccountListLoaded = true;
           syncAdminStats(portalState.bookings);
           renderAdminAccounts();
@@ -9439,7 +9441,8 @@
         try {
           var deleteResponse = await fetch('/api/admin/accounts/' + encodeURIComponent(row.dataset.accountId), {
             method: 'DELETE',
-            credentials: 'same-origin'
+            credentials: 'same-origin',
+            headers: { 'X-Account-Source': adminAccountSource }
           });
           var deleteResult = await readJsonResponse(deleteResponse);
           if (!deleteResponse.ok || !deleteResult || deleteResult.success !== true) {
@@ -9468,7 +9471,7 @@
           method: 'PATCH',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ role: role, status: status })
+          body: JSON.stringify({ role: role, status: status, source: adminAccountSource })
         });
         var result = await readJsonResponse(response);
         if (!response.ok || !result || result.success !== true || !result.data) {
