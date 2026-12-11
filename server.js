@@ -217,6 +217,10 @@ async function getUsersByEmail(email) {
     try {
       return await supabaseStore.findUsersByEmail(normalizedEmail);
     } catch (error) {
+      if (IS_DEPLOYED_ENVIRONMENT) {
+        console.error('Supabase user lookup failed:', error);
+        throw error;
+      }
       console.warn('Supabase user lookup failed; using JSON fallback:', error.message);
     }
   }
@@ -367,10 +371,14 @@ async function getUsersStore() {
       usersStoreSource = 'supabase';
     } catch (error) {
       usersStoreSource = 'json';
+      if (IS_DEPLOYED_ENVIRONMENT) throw error;
       console.warn('Supabase users read failed; using JSON fallback:', error.message);
     }
   } else {
     usersStoreSource = 'json';
+    if (IS_DEPLOYED_ENVIRONMENT) {
+      throw new Error('Supabase account storage is not configured for this deployment.');
+    }
   }
   return usersStore;
 }
@@ -687,6 +695,12 @@ function upsertUserInMemory(user) {
 }
 
 async function persistUser(user) {
+  if (IS_DEPLOYED_ENVIRONMENT && !supabaseStore.enabled) {
+    const error = new Error('Supabase account storage is not configured.');
+    error.code = 'PERSISTENCE_UNAVAILABLE';
+    throw error;
+  }
+
   if (supabaseStore.enabled) {
     try {
       const saved = await supabaseStore.insertUser(user);
@@ -696,11 +710,20 @@ async function persistUser(user) {
       // A genuine duplicate must reach the caller as a 409. Falling through to the
       // JSON store here would silently "succeed" and create a second account.
       if (isUniqueViolation(error)) throw error;
+      if (IS_DEPLOYED_ENVIRONMENT) {
+        error.code = error.code || 'PERSISTENCE_UNAVAILABLE';
+        throw error;
+      }
       console.warn('Supabase user write failed; using JSON fallback:', error.message);
     }
   }
   upsertUserInMemory(user);
-  saveUsersToDisk();
+  if (!saveUsersToDisk()) {
+    usersStore = usersStore.filter((entry) => String(entry.id) !== String(user.id));
+    const error = new Error('Unable to persist the account to the local account store.');
+    error.code = 'PERSISTENCE_UNAVAILABLE';
+    throw error;
+  }
   return user;
 }
 
@@ -721,6 +744,9 @@ async function persistUserUpdate(id, changes) {
 }
 
 async function updateAdminAccount(id, changes, source) {
+  if (IS_DEPLOYED_ENVIRONMENT && source !== 'supabase') {
+    throw new Error('Local account storage is not durable on this deployment. Configure Supabase.');
+  }
   if (source === 'supabase') {
     if (!supabaseStore.enabled) throw new Error('Supabase account storage is not configured.');
     return supabaseStore.updateUser(id, changes);
@@ -738,6 +764,9 @@ async function updateAdminAccount(id, changes, source) {
 }
 
 async function deleteAdminAccount(id, source) {
+  if (IS_DEPLOYED_ENVIRONMENT && source !== 'supabase') {
+    throw new Error('Local account storage is not durable on this deployment. Configure Supabase.');
+  }
   if (source === 'supabase') {
     if (!supabaseStore.enabled) throw new Error('Supabase account storage is not configured.');
     return supabaseStore.deleteUser(id);
@@ -2131,6 +2160,12 @@ app.post('/api/auth/register', async (req, res) => {
       });
     }
     console.error('Registration failed:', error);
+    if (IS_DEPLOYED_ENVIRONMENT) {
+      return res.status(503).json({
+        success: false,
+        error: 'Account storage is unavailable. Check the Supabase environment variables and connection in Vercel.'
+      });
+    }
     return res.status(500).json({
       success: false,
       error: 'Could not create your account. Please try again.'
@@ -2148,11 +2183,19 @@ app.post('/api/auth/login', async (req, res) => {
     });
   }
 
+  if (IS_DEPLOYED_ENVIRONMENT && !supabaseStore.enabled) {
+    return res.status(503).json({
+      success: false,
+      error: 'Sign-in is not configured on this deployment. Check the Supabase environment variables in Vercel.'
+    });
+  }
+
   try {
     // Avoid downloading every user row on the login critical path.
     const matchingUsers = await getUsersByEmail(email);
     let user = await findUserByCredentials(email, password, null, matchingUsers);
     let authenticatedIdentity = null;
+    let supabaseAuthUnavailable = false;
 
     if (!user && supabaseStore.enabled &&
         typeof supabaseStore.authenticateWithPassword === 'function') {
@@ -2185,6 +2228,7 @@ app.post('/api/auth/login', async (req, res) => {
         if (isSupabaseCredentialRejection(error)) {
           console.warn('Supabase rejected the sign-in credentials.');
         } else if (isSupabaseUnavailable(error)) {
+          supabaseAuthUnavailable = true;
           console.warn('Supabase Auth is unreachable; continuing with the local account store.');
         } else {
           throw error;
@@ -2207,6 +2251,13 @@ app.post('/api/auth/login', async (req, res) => {
         return res.status(403).json({
           success: false,
           error: 'Your Admin account is pending approval from an authorized Admin.'
+        });
+      }
+
+      if (supabaseAuthUnavailable) {
+        return res.status(503).json({
+          success: false,
+          error: 'Sign-in is temporarily unavailable because Supabase Auth cannot be reached. Check the Vercel Supabase configuration and try again.'
         });
       }
 
