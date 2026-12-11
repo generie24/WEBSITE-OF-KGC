@@ -537,7 +537,20 @@ function createSupabaseStore() {
         timestamp: booking.timestamp
       };
 
-      const { data, error } = await client.from('bookings').insert(insertPayload).select().single();
+      let { data, error } = await client.from('bookings').insert(insertPayload).select().single();
+      if (
+        error &&
+        insertPayload.user_id &&
+        error.code === '23503' &&
+        String(error.message || '').includes('bookings_user_id_fkey')
+      ) {
+        const retry = await client.from('bookings')
+          .insert(Object.assign({}, insertPayload, { user_id: null }))
+          .select()
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
       if (error) throw error;
       return mapBooking(data);
     },

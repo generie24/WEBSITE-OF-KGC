@@ -98,8 +98,10 @@ function saveBookingsToDisk() {
   try {
     ensureDataDirectory();
     fs.writeFileSync(BOOKINGS_FILE, JSON.stringify(bookingsStore, null, 2), 'utf8');
+    return true;
   } catch (err) {
     console.warn('⚠️  Could not save bookings.json:', err.message);
+    return false;
   }
 }
 
